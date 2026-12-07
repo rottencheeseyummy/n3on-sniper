@@ -302,7 +302,7 @@ class SimFeed:
                              s[:3], s[3:6], pip_of(digits, point))
         self.sig[s] = p * (0.00022 if s == "XAUUSD" else 0.00035 if s == "XAGUSD" else 0.00011)
         self.spread[s] = 25 if s == "XAUUSD" else 30 if s == "XAGUSD" else (10 if "USD" in s else 18)
-        n = 10 * 1440
+        n = 15 * 1440
         o, h, l, c = self._gen(s, n)
         t = end_t - (n - np.arange(n, dtype=np.int64)) * 60
         self.hist[s] = {"t": t, "o": o, "h": h, "l": l, "c": c}

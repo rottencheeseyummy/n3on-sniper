@@ -7,11 +7,15 @@ from datetime import datetime, timedelta
 import numpy as np
 
 from .config import DEFAULTS
+from .engine import Engine
 from .executor import PaperExecutor
 from .feed import Bars, Spec, Tick
 from .risk import RiskManager
+from .selector import render_selector, render_style_selector
 from .sessions import NY, SessionClock
-from .strategy import GRADES, Strategy
+from .smc import SMCStrategy
+from .strategy import GRADES, Strategy, create_strategy, normalize_method
+from .styles import apply_style_config, is_symbol_excluded, normalize_style
 
 DAY = datetime(2026, 12, 4, tzinfo=NY)  # a Friday
 PATTERN = [  # NY time, o, h, l, c  - textbook bullish NY AM Silver Bullet
@@ -113,6 +117,9 @@ class StubFeed:
 
     def tick(self, s):
         return None
+
+    def shutdown(self):
+        pass
 
 
 class NullJournal:
@@ -251,5 +258,245 @@ def main():
     print("- news")
     ok &= news_tests(cfg)
 
+    print("- SMC (Smart Money Concept)")
+    ok &= smc_tests(cfg, clock, h1, d1)
+
+    print("- method factory, selector UI & engine switch")
+    ok &= method_tests(cfg, clock)
+
+    print("- trading styles (scalping / intraday / swing + XAUUSD exclusion)")
+    ok &= style_tests(cfg, clock)
+
     print("RESULT:", "ALL PASS" if ok else "FAILURES")
     return 0 if ok else 1
+
+
+def _build_pattern_m1(pat, end_hhmm: str, base_price: float = 1.1000) -> Bars:
+    n = 300
+    end = ts(end_hhmm)
+    t = end - (n - 1 - np.arange(n)) * 60
+    o = np.zeros(n)
+    h = np.zeros(n)
+    l = np.zeros(n)
+    c = np.zeros(n)
+    npat = len(pat)
+    prev = base_price
+    for i in range(n - npat):
+        mid = base_price + 0.0003 * np.sin(2 * np.pi * i / 20.0)
+        o[i], c[i] = prev, mid
+        h[i] = max(o[i], c[i]) + 0.0001
+        l[i] = min(o[i], c[i]) - 0.0001
+        prev = mid
+    for k, (oo, hh, ll, cc) in enumerate(pat):
+        i = n - npat + k
+        o[i], h[i], l[i], c[i] = oo, hh, ll, cc
+    return Bars(t.astype(np.int64), o, h, l, c)
+
+
+def smc_tests(cfg, clock, h1, d1) -> bool:
+    smc = SMCStrategy(cfg, clock)
+    ok = True
+
+    # Textbook Bullish SMC CHoCH: downtrend (LH -> LL), bearish OB at the LL,
+    # strong bullish impulse closing above LH (CHoCH) leaving an FVG imbalance,
+    # followed by an internal pullback low (IDM) above the OB.
+    choch_pat = [
+        (1.1020, 1.1023, 1.1018, 1.1019),
+        (1.1019, 1.1025, 1.1018, 1.1024),
+        (1.1024, 1.1028, 1.1020, 1.1021),  # prior swing high (1.1028)
+        (1.1021, 1.1022, 1.1012, 1.1014),
+        (1.1014, 1.1015, 1.1004, 1.1005),
+        (1.1005, 1.1006, 1.0998, 1.1000),  # prior swing low (1.0998)
+        (1.1000, 1.1007, 1.0999, 1.1006),
+        (1.1006, 1.1011, 1.1004, 1.1010),  # lower high = CHoCH reference (1.1011)
+        (1.1010, 1.1010, 1.1002, 1.1003),
+        (1.1003, 1.1004, 1.0994, 1.0995),
+        (1.0995, 1.0997, 1.0988, 1.0990),  # Lower Low + Bullish Order Block (1.0988 - 1.0997)
+        (1.0990, 1.1016, 1.0990, 1.1015),  # strong impulse closes > 1.1011 = Bullish CHoCH!
+        (1.1015, 1.1024, 1.1011, 1.1022),  # FVG (1.0997 - 1.1011) left above OB
+        (1.1022, 1.1023, 1.1015, 1.1016),
+        (1.1016, 1.1017, 1.1009, 1.1011),
+        (1.1011, 1.1012, 1.1005, 1.1008),  # internal IDM swing low (1.1005) above OB top (1.0997)
+        (1.1008, 1.1015, 1.1007, 1.1014),
+        (1.1014, 1.1018, 1.1012, 1.1016),
+        (1.1016, 1.1017, 1.1011, 1.1012),
+    ]
+    m1_c = _build_pattern_m1(choch_pat, "11:40", base_price=1.1020)
+    m5_c = aggregate(m1_c, 300)
+    now_c = float(ts("11:41")) + 10  # outside SB/KZ to confirm SMC trades all sessions
+    an_c, setups_c = smc.analyze("EURUSD", SPEC, m1_c, m5_c, h1, d1, Tick(1.10115, 1.10124, now_c), now_c, lambda s: None)
+    longs = [s for s in setups_c if s.direction > 0]
+    ok &= check("SMC bullish CHoCH detected", len(longs) == 1, f"(setups={[(s.direction, s.model) for s in setups_c]})")
+    if longs:
+        su = longs[0]
+        print(f"      {su.model} {su.grade}/{su.score} entry {su.entry:.5f} SL {su.sl:.5f} TP {su.tp:.5f} "
+              f"({su.tp_label}) RR {su.rr} | {', '.join(su.confluences)}")
+        ok &= check("SMC model is SMC CHoCH", su.model == "SMC CHoCH")
+        ok &= check("SMC OB entry at 1.09970", abs(su.entry - 1.0997) < 1e-9, f"entry={su.entry:.5f}")
+        ok &= check("SMC OB zone 1.09880-1.09970", abs(su.fvg_bottom - 1.0988) < 1e-9 and abs(su.fvg_top - 1.0997) < 1e-9)
+        ok &= check("SMC SL below OB low 1.09880", su.sl < 1.0988)
+        ok &= check("SMC has OB+IMB and IDM confluences", "OB+IMB" in su.confluences and any("IDM" in x for x in su.confluences))
+        ok &= check("SMC off-KZ grade not capped to C", su.grade in ("A+", "A", "B"), f"grade={su.grade}")
+        ok &= check("SMC RR >= min_rr", su.rr >= cfg["risk"]["min_rr"])
+
+    # Bearish SMC CHoCH mirror
+    mm1_c, mh1, md1 = mirror(m1_c), mirror(h1), mirror(d1)
+    _, setups_cm = smc.analyze("EURUSD", SPEC, mm1_c, aggregate(mm1_c, 300), mh1, md1,
+                               Tick(2.2 - 1.10124, 2.2 - 1.10115, now_c), now_c, lambda s: None)
+    shorts = [s for s in setups_cm if s.direction < 0]
+    ok &= check("SMC bearish CHoCH mirror detected", len(shorts) == 1 and shorts[0].model == "SMC CHoCH")
+    if shorts:
+        su = shorts[0]
+        ok &= check("SMC bearish OB entry mirrored", abs(su.entry - (2.2 - 1.0997)) < 1e-9)
+        ok &= check("SMC bearish SL above OB high", su.sl > 2.2 - 1.0988)
+
+    # Invalidated SMC OB rejected when tick already ran through SL
+    _, setups_inv = smc.analyze("EURUSD", SPEC, m1_c, m5_c, h1, d1, Tick(1.0980, 1.09809, now_c), now_c, lambda s: None)
+    ok &= check("SMC invalidated OB rejected", not [s for s in setups_inv if s.direction > 0])
+
+    # Textbook Bullish SMC BOS (uptrend continuation: HL -> HH -> HL -> break above HH)
+    bos_pat = [
+        (1.0980, 1.0984, 1.0978, 1.0982),
+        (1.0982, 1.0985, 1.0979, 1.0980),
+        (1.0980, 1.0982, 1.0975, 1.0978),  # HL1 (1.0975)
+        (1.0978, 1.0986, 1.0977, 1.0985),
+        (1.0985, 1.0992, 1.0984, 1.0990),  # HH1 (1.0992)
+        (1.0990, 1.0991, 1.0984, 1.0985),
+        (1.0985, 1.0987, 1.0981, 1.0983),  # HL2 (1.0981)
+        (1.0983, 1.0994, 1.0982, 1.0993),
+        (1.0993, 1.1002, 1.0992, 1.1000),  # HH2 = BOS reference (1.1002 > HH1 1.0992)
+        (1.1000, 1.1000, 1.0993, 1.0995),
+        (1.0995, 1.0996, 1.0989, 1.0991),  # HL3 (1.0989 > HL2 1.0981) + Bullish OB (1.0989 - 1.0996)
+        (1.0991, 1.1014, 1.0991, 1.1012),  # strong impulse closes > 1.1002 = Bullish BOS!
+        (1.1012, 1.1018, 1.1008, 1.1016),  # FVG above OB (1.0996 - 1.1008)
+        (1.1016, 1.1017, 1.1010, 1.1012),
+        (1.1012, 1.1015, 1.1007, 1.1009),
+        (1.1009, 1.1012, 1.1006, 1.1010),
+    ]
+    m1_b = _build_pattern_m1(bos_pat, "11:40", base_price=1.0980)
+    m5_b = aggregate(m1_b, 300)
+    _, setups_b = smc.analyze("EURUSD", SPEC, m1_b, m5_b, h1, d1, Tick(1.10095, 1.10104, now_c), now_c, lambda s: None)
+    bos_longs = [s for s in setups_b if s.direction > 0]
+    ok &= check("SMC bullish BOS detected", len(bos_longs) == 1 and bos_longs[0].model == "SMC BOS",
+                f"(setups={[(s.direction, s.model) for s in setups_b]})")
+    if bos_longs:
+        su = bos_longs[0]
+        print(f"      {su.model} {su.grade}/{su.score} entry {su.entry:.5f} SL {su.sl:.5f} TP {su.tp:.5f} "
+              f"({su.tp_label}) RR {su.rr} | {', '.join(su.confluences)}")
+        ok &= check("SMC BOS OB entry at 1.09960", abs(su.entry - 1.0996) < 1e-9, f"entry={su.entry:.5f}")
+    return ok
+
+
+def method_tests(cfg, clock) -> bool:
+    import io
+    from rich.console import Console
+
+    ok = True
+    ok &= check("normalize ict_sb aliases",
+                normalize_method("1") == "ict_sb" and normalize_method("silver_bullet") == "ict_sb")
+    ok &= check("normalize smc aliases",
+                normalize_method("2") == "smc" and normalize_method("smart_money") == "smc")
+    bad_raised = False
+    try:
+        normalize_method("unknown_strat")
+    except ValueError:
+        bad_raised = True
+    ok &= check("normalize rejects unknown method", bad_raised)
+
+    ok &= check("factory returns Strategy for ict_sb", isinstance(create_strategy("ict_sb", cfg, clock), Strategy))
+    ok &= check("factory returns SMCStrategy for smc", isinstance(create_strategy("smc", cfg, clock), SMCStrategy))
+
+    # Render selector for both methods and widths without crashing
+    con = Console(width=120, record=True, file=io.StringIO())
+    con.print(render_selector(cfg, "live", "Broker | Demo #12345 | 30 symbols", 0, 1, 120))
+    txt0 = con.export_text()
+    con2 = Console(width=90, record=True, file=io.StringIO())
+    con2.print(render_selector(cfg, "live", "Broker | Demo #12345 | 30 symbols", 1, 2, 90))
+    txt1 = con2.export_text()
+    ok &= check("selector renders ICT + SMC cards",
+                "MT5 CONNECTED" in txt0 and "ICT SILVER BULLET" in txt0 and "SMART MONEY CONCEPT" in txt1)
+
+    # Engine init + runtime method switching
+    c = copy.deepcopy(cfg)
+    c["news"]["enabled"] = False
+    feed = StubFeed()
+    feed.symbols = ["EURUSD"]
+    feed.specs = {"EURUSD": SPEC}
+    feed.status = lambda: {"connected": True, "ping_ms": 1.0, "trade_allowed": True, "company": "STUB"}
+    feed.bars = lambda s, tf, n: Bars.empty()
+    ex = PaperExecutor(feed, c, NullJournal())
+    eng = Engine(c, feed, ex, NullJournal(), "paper", method="smc")
+    ok &= check("engine boots with SMC method", eng.method == "smc" and isinstance(eng.strategy, SMCStrategy))
+    eng.switch_method("ict_sb")
+    ok &= check("engine switches to ICT Silver Bullet", eng.method == "ict_sb" and isinstance(eng.strategy, Strategy))
+    eng.shutdown()
+    return ok
+
+
+def style_tests(cfg, clock) -> bool:
+    import io
+    from rich.console import Console
+
+    ok = True
+    ok &= check("normalize style aliases",
+                normalize_style("1") == "scalping"
+                and normalize_style("inday") == "intraday"
+                and normalize_style("3") == "swing")
+    bad = False
+    try:
+        normalize_style("yolo")
+    except ValueError:
+        bad = True
+    ok &= check("normalize rejects unknown style", bad)
+
+    # Style config profiles
+    eff_sc, prof_sc = apply_style_config(cfg, "scalping")
+    eff_in, prof_in = apply_style_config(cfg, "intraday")
+    eff_sw, prof_sw = apply_style_config(cfg, "swing")
+    ok &= check("scalping timeframes M1/M5/H1",
+                (prof_sc["exec_tf"], prof_sc["mid_tf"], prof_sc["htf_tf"]) == ("M1", "M5", "H1"))
+    ok &= check("intraday timeframes M5/M15/H1",
+                (prof_in["exec_tf"], prof_in["mid_tf"], prof_in["htf_tf"]) == ("M5", "M15", "H1"))
+    ok &= check("swing timeframes M15/H1/H4 + SMC preferred",
+                (prof_sw["exec_tf"], prof_sw["mid_tf"], prof_sw["htf_tf"]) == ("M15", "H1", "H4")
+                and prof_sw["preferred_method"] == "smc")
+    ok &= check("swing excludes XAUUSD (+ broker suffix variants)",
+                is_symbol_excluded("XAUUSD", "XAUUSDm", prof_sw["exclude_symbols"])
+                and not is_symbol_excluded("EURUSD", "EURUSDm", prof_sw["exclude_symbols"]))
+    ok &= check("swing risk & management overrides applied",
+                eff_sw["risk"]["min_rr"] >= 2.5 and eff_sw["management"]["max_trade_minutes"] >= 7200)
+
+    # Render style selector (wide + narrow + Swing SMC recommendation dialog)
+    con1 = Console(width=130, record=True, file=io.StringIO())
+    con1.print(render_style_selector(cfg, "live", "smc", "Broker | Demo #1", 2, 1, 130, False))
+    s1 = con1.export_text()
+    con2 = Console(width=100, record=True, file=io.StringIO())
+    con2.print(render_style_selector(cfg, "live", "ict_sb", "Broker | Demo #1", 2, 2, 100, True))
+    s2 = con2.export_text()
+    ok &= check("style selector renders all 3 styles + XAUUSD skip",
+                "SCALPING" in s1 and "INTRADAY" in s1 and "SWING" in s1 and "XAUUSD" in s1)
+    ok &= check("ICT + Swing shows SMC recommendation prompt",
+                "RECOMMENDED FOR SWING: SMC" in s2 and "Switch to SMC + SWING" in s2)
+
+    # Engine with XAUUSD + EURUSD: Swing must auto-exclude XAUUSD; switching back restores it
+    c = copy.deepcopy(cfg)
+    c["news"]["enabled"] = False
+    xau_spec = Spec("XAUUSD", "XAUUSDm", 2, 0.01, 0.01, 1.0, 100.0, 0.01, 0.01, 100.0, 3, 0, 0, 4, "XAU", "USD", 0.1)
+    feed = StubFeed()
+    feed.symbols = ["XAUUSD", "EURUSD"]
+    feed.specs = {"XAUUSD": xau_spec, "EURUSD": SPEC}
+    feed.status = lambda: {"connected": True, "ping_ms": 1.0, "trade_allowed": True, "company": "STUB"}
+    feed.bars = lambda s, tf, n: Bars.empty()
+    ex = PaperExecutor(feed, c, NullJournal())
+    eng = Engine(c, feed, ex, NullJournal(), "paper", method="smc", style="swing")
+    ok &= check("engine swing excludes XAUUSD",
+                "XAUUSD" not in eng.syms and "XAUUSD" in eng.excluded_syms and "EURUSD" in eng.syms)
+    ok &= check("engine swing uses M15/H1/H4", (eng.exec_tf, eng.mid_tf, eng.htf_tf) == ("M15", "H1", "H4"))
+    eng.switch_style("intraday")
+    ok &= check("engine switch to intraday restores XAUUSD & M5/M15/H1",
+                "XAUUSD" in eng.syms and not eng.excluded_syms and (eng.exec_tf, eng.mid_tf, eng.htf_tf) == ("M5", "M15", "H1"))
+    eng.switch_style("swing")
+    ok &= check("engine switch back to swing re-excludes XAUUSD",
+                "XAUUSD" not in eng.syms and "XAUUSD" in eng.excluded_syms)
+    eng.shutdown()
+    return ok

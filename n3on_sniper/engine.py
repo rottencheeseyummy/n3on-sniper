@@ -7,11 +7,12 @@ from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime
 
-from .feed import Bars, Tick
+from .feed import TF_SECONDS, Bars, Tick
 from .news import NewsService
 from .risk import RiskManager
 from .sessions import NY, SessionClock
-from .strategy import Analysis, Setup, Strategy, grade_rank
+from .strategy import METHODS, Analysis, Setup, create_strategy, grade_rank, normalize_method
+from .styles import STYLES, apply_style_config, is_symbol_excluded, normalize_style
 
 
 @dataclass
@@ -40,16 +41,38 @@ ACTIVE = ("ARMED", "PENDING")
 
 
 class Engine:
-    def __init__(self, cfg: dict, feed, executor, journal, mode: str):
-        self.cfg = cfg
+    def __init__(
+        self,
+        cfg: dict,
+        feed,
+        executor,
+        journal,
+        mode: str,
+        method: str | None = None,
+        style: str | None = None,
+    ):
+        self.base_cfg = cfg
         self.feed = feed
         self.ex = executor
         self.journal = journal
         self.mode = mode
-        self.clock = SessionClock(cfg)
-        self.strategy = Strategy(cfg, self.clock)
-        self.risk = RiskManager(cfg)
-        self.syms: dict[str, SymState] = {s: SymState(s, feed.specs[s]) for s in feed.symbols}
+        self.method = normalize_method(method or cfg.get("method", "ict_sb"))
+        self.method_meta = METHODS[self.method]
+        self.style = normalize_style(style or cfg.get("style", "scalping"))
+        self.cfg, self.style_meta = apply_style_config(self.base_cfg, self.style)
+        self.exec_tf = self.style_meta["exec_tf"]
+        self.mid_tf = self.style_meta["mid_tf"]
+        self.htf_tf = self.style_meta["htf_tf"]
+        self.exec_sec = TF_SECONDS[self.exec_tf]
+        self.mid_sec = TF_SECONDS[self.mid_tf]
+        self.htf_sec = TF_SECONDS[self.htf_tf]
+        self.clock = SessionClock(self.cfg)
+        self.strategy = create_strategy(self.method, self.cfg, self.clock)
+        self.risk = RiskManager(self.cfg)
+        self.all_syms: dict[str, SymState] = {s: SymState(s, feed.specs[s]) for s in feed.symbols}
+        self.syms: dict[str, SymState] = {}
+        self.excluded_syms: list[str] = []
+        self._apply_symbol_filter()
         self.setups: dict[str, Setup] = {}
         self.seen: set[str] = set()
         self.logs: deque = deque(maxlen=500)
@@ -57,6 +80,7 @@ class Engine:
         self.queue: deque = deque()
         self.queued: set[str] = set()
         self.cur_minute = None
+        self.cur_bar_key = None
         self.cur_window = None
         self.paused = False
         self.halted = False
@@ -85,12 +109,26 @@ class Engine:
         self.algo_off = False
         self._t_reconnect = 0.0
         self.show_news = True
-        self.news = NewsService(cfg, self.log)
+        self.news = NewsService(self.cfg, self.log)
         self.news.start()
         for s in self.syms:
             self._enqueue(s)
 
+    def _apply_symbol_filter(self):
+        excl = self.style_meta.get("exclude_symbols") or []
+        self.syms = {}
+        self.excluded_syms = []
+        for s, st in self.all_syms.items():
+            if is_symbol_excluded(s, getattr(st.spec, "broker", s), excl):
+                self.excluded_syms.append(s)
+            else:
+                self.syms[s] = st
+
     # ------------------------------------------------------------------ utils
+    @property
+    def strat_cfg(self) -> dict:
+        return self.cfg[self.method_meta["section"]]
+
     def now(self) -> float:
         return self.feed.now_utc()
 
@@ -123,7 +161,14 @@ class Engine:
         arm = self.active_setups(s)
         if arm:
             su = arm[-1]
-            return f"ARMED {'▲' if su.direction > 0 else '▼'} {su.grade} {su.model.split()[0]}", "ARMED"
+            tag = {
+                "SILVER BULLET": "SB",
+                "ICT SNIPER": "SNP",
+                "SNIPER OFF-KZ": "OFF",
+                "SMC CHoCH": "CHoCH",
+                "SMC BOS": "BOS",
+            }.get(su.model, su.model.split()[0])
+            return f"ARMED {'▲' if su.direction > 0 else '▼'} {su.grade} {tag}", "ARMED"
         if st.raid_until > now:
             return st.raid_text, "bold #ffd23f"
         return st.an.stage, st.an.stage_style
@@ -155,18 +200,28 @@ class Engine:
         now = self.now()
         m = int(now // 60)
         if m != self.cur_minute:
-            first = self.cur_minute is None
             self.cur_minute = m
+            self._session_events(now)
+            self._news_events(now)
+        bkey = int(now // self.exec_sec)
+        if bkey != self.cur_bar_key:
+            first = self.cur_bar_key is None
+            self.cur_bar_key = bkey
             if not first:
                 for s in self.syms:
                     self._enqueue(s)
-            self._session_events(now)
-            self._news_events(now)
         ticks = {}
-        for s, st in self.syms.items():
+        managed_syms = {p.symbol for p in self.positions}
+        for s, st in self.all_syms.items():
+            active = s in self.syms
+            if not active and s not in managed_syms:
+                continue
             tk = self.feed.tick(s)
             if tk is not None:
-                self._on_tick(st, tk, now)
+                if active:
+                    self._on_tick(st, tk, now)
+                else:
+                    st.tick = tk
             if st.tick is not None:
                 ticks[s] = st.tick
         self.ex.on_ticks(ticks)
@@ -196,9 +251,15 @@ class Engine:
         name = w.name if w else None
         if name != self.cur_window:
             if w is not None and kind == "SB":
-                self.log(f">>> {w.name} OPEN {w.label()} NY - hunting raid > MSS > FVG on every pair", "bold #ff3df2")
+                if self.method == "smc":
+                    self.log(f">>> {w.name} OPEN {w.label()} NY - SMC session confluence bonus active", "bold #00f0ff")
+                else:
+                    self.log(f">>> {w.name} OPEN {w.label()} NY - hunting raid > MSS > FVG on every pair", "bold #ff3df2")
             elif w is not None:
-                self.log(f">>> {w.name} active {w.label()} NY - sniper entries enabled", "bold #00f0ff")
+                if self.method == "smc":
+                    self.log(f">>> {w.name} active {w.label()} NY - SMC structure + OB scan active", "bold #00f0ff")
+                else:
+                    self.log(f">>> {w.name} active {w.label()} NY - sniper entries enabled", "bold #00f0ff")
             elif self.cur_window is not None:
                 self.log(f"<<< {self.cur_window} closed", "#8a93a6")
             self.cur_window = name
@@ -230,6 +291,7 @@ class Engine:
         pip = st.spec.pip
         p = tk.bid
         up = dn = None
+        watch_lbl = "CHoCH" if self.method == "smc" else "MSS"
         for lv in an.levels:
             key = (lv.label, round(lv.price, 6))
             if lv.side == "BSL":
@@ -239,8 +301,8 @@ class Engine:
                     st.raid_text = f"BSL RAID {lv.label}"
                     if lv.major or lv.label.startswith("M5"):
                         self.log(f"{st.sym} raiding {lv.label} {lv.price:.{st.spec.digits}f} - buy-side liquidity "
-                                 f"taken, watching for MSS ▼", "bold #ffd23f")
-                    return f"RAID {lv.label} {lv.price:.{st.spec.digits}f} > watch MSS ▼", "bold #ffd23f"
+                                 f"taken, watching for {watch_lbl} ▼", "bold #ffd23f")
+                    return f"RAID {lv.label} {lv.price:.{st.spec.digits}f} > watch {watch_lbl} ▼", "bold #ffd23f"
                 if lv.price >= p and (up is None or lv.price < up.price):
                     up = lv
             else:
@@ -250,16 +312,21 @@ class Engine:
                     st.raid_text = f"SSL RAID {lv.label}"
                     if lv.major or lv.label.startswith("M5"):
                         self.log(f"{st.sym} raiding {lv.label} {lv.price:.{st.spec.digits}f} - sell-side liquidity "
-                                 f"taken, watching for MSS ▲", "bold #ffd23f")
-                    return f"RAID {lv.label} {lv.price:.{st.spec.digits}f} > watch MSS ▲", "bold #ffd23f"
+                                 f"taken, watching for {watch_lbl} ▲", "bold #ffd23f")
+                    return f"RAID {lv.label} {lv.price:.{st.spec.digits}f} > watch {watch_lbl} ▲", "bold #ffd23f"
                 if lv.price <= p and (dn is None or lv.price > dn.price):
                     dn = lv
         for su in self.active_setups(st.sym):
+            poi = "OB" if su.model.startswith("SMC") else "entry"
             if su.direction > 0:
                 dist = (tk.ask - su.entry) / pip
-                return f"ARMED LONG {su.grade} entry {dist:.1f}p away", "bold #00f0ff"
+                return f"ARMED LONG {su.grade} {poi} {dist:.1f}p away", "bold #00f0ff"
             dist = (su.entry - tk.bid) / pip
-            return f"ARMED SHORT {su.grade} entry {dist:.1f}p away", "bold #00f0ff"
+            return f"ARMED SHORT {su.grade} {poi} {dist:.1f}p away", "bold #00f0ff"
+        for top, bot, d, lab in an.obs:
+            if bot <= p <= top:
+                return f"inside {'bull' if d > 0 else 'bear'} {lab} {bot:.{st.spec.digits}f}-{top:.{st.spec.digits}f}", \
+                       "#00f0ff"
         for top, bot, d in an.fvgs:
             if bot <= p <= top:
                 return f"inside {'bull' if d > 0 else 'bear'} FVG {bot:.{st.spec.digits}f}-{top:.{st.spec.digits}f}", \
@@ -365,7 +432,10 @@ class Engine:
                 if su.ended and now - su.ended > 900:
                     self.setups.pop(su.id, None)
                 continue
-            st = self.syms[su.symbol]
+            st = self.syms.get(su.symbol)
+            if st is None:
+                self._end(su, "CANCELLED", f"excluded by {self.style_meta['short']} style", now)
+                continue
             tk = st.tick
             if tk is None:
                 continue
@@ -382,7 +452,8 @@ class Engine:
                     self._end(su, "CANCELLED", "pending order removed externally", now)
                     continue
             if now > su.expires:
-                self._end(su, "EXPIRED", "no retrace into FVG before expiry", now)
+                zone_name = "OB" if su.model.startswith("SMC") else "FVG"
+                self._end(su, "EXPIRED", f"no retrace into {zone_name} before expiry", now)
                 continue
             if su.direction > 0:
                 if tk.bid <= su.sl:
@@ -417,8 +488,14 @@ class Engine:
 
     def _comment(self, su: Setup):
         tag = self.cfg["comment_tag"]
-        short = {"SILVER BULLET": "SB", "ICT SNIPER": "SNP", "SNIPER OFF-KZ": "OFF"}.get(su.model, "N3")
-        return f"{tag} {short} {su.grade}"
+        short = {
+            "SILVER BULLET": "SB",
+            "ICT SNIPER": "SNP",
+            "SNIPER OFF-KZ": "OFF",
+            "SMC CHoCH": "SMC-CH",
+            "SMC BOS": "SMC-BOS",
+        }.get(su.model, "N3")
+        return f"{tag} {short} {self.style_meta['tag']} {su.grade}"
 
     def _trigger(self, su: Setup, st: SymState, tk: Tick, now: float):
         if self.link_down or self.algo_off:
@@ -475,7 +552,7 @@ class Engine:
     def _manage(self, now: float):
         mg = self.cfg["management"]
         for p in list(self.positions):
-            st = self.syms.get(p.symbol)
+            st = self.all_syms.get(p.symbol)
             if st is None or st.tick is None:
                 continue
             price = st.tick.bid if p.direction > 0 else st.tick.ask
@@ -565,15 +642,18 @@ class Engine:
             self.analysis_ms = (time.perf_counter() - t0) * 1000 / did
 
     def _analyze(self, s: str, now: float):
-        st = self.syms[s]
+        st = self.syms.get(s)
+        if st is None:
+            return
         f = self.feed
-        st.m1 = f.bars(s, "M1", 300)
-        k5, kh = int(now // 300), int(now // 900)
-        if st.m5 is None or st.m5_key != k5:
-            st.m5, st.m5_key = f.bars(s, "M5", 600), k5
+        st.m1 = f.bars(s, self.exec_tf, 300)
+        km = int(now // self.mid_sec)
+        kh = int(now // max(900, self.htf_sec // 4))
+        if st.m5 is None or st.m5_key != km:
+            st.m5, st.m5_key = f.bars(s, self.mid_tf, 400), km
         if st.h1 is None or st.h1_key != kh:
-            st.h1, st.d1, st.h1_key = f.bars(s, "H1", 200), f.bars(s, "D1", 10), kh
-        expect = int(now // 60) * 60 - 60
+            st.h1, st.d1, st.h1_key = f.bars(s, self.htf_tf, 200), f.bars(s, "D1", 30), kh
+        expect = int(now // self.exec_sec) * self.exec_sec - self.exec_sec
         if (len(st.m1) and st.m1.t[-1] < expect and st.tick is not None and now - st.tick.t < 60
                 and st.retries < 3):
             st.retries += 1
@@ -583,10 +663,17 @@ class Engine:
         old = st.an.stage
         an, setups = self.strategy.analyze(s, st.spec, st.m1, st.m5, st.h1, st.d1, st.tick, now, self._peer_m1)
         st.an = an
-        if an.stage != old and (an.stage.startswith("MSS") or "SWEPT" in an.stage):
-            style = "#ff7af6" if an.stage.startswith("MSS") else "#ffd23f"
+        if an.stage != old and (an.stage.startswith(("MSS", "CHoCH", "BOS")) or "SWEPT" in an.stage):
+            if an.stage.startswith("CHoCH"):
+                style = "#00f0ff"
+            elif an.stage.startswith("BOS"):
+                style = "#7a5cff"
+            elif an.stage.startswith("MSS"):
+                style = "#ff7af6"
+            else:
+                style = "#ffd23f"
             self.log(f"{s} {an.stage}", style)
-        min_g = self.cfg["strategy"]["min_grade"]
+        min_g = self.strat_cfg["min_grade"]
         for su in setups:
             if su.id in self.seen:
                 continue
@@ -596,7 +683,7 @@ class Engine:
                 continue
             for old_su in self.active_setups(s):
                 if old_su.direction == su.direction:
-                    self._end(old_su, "REPLACED", "fresher raid on same side", now)
+                    self._end(old_su, "REPLACED", "fresher setup on same side", now)
             self.setups[su.id] = su
             self.setups_today += 1
             d = st.spec.digits
@@ -605,10 +692,76 @@ class Engine:
                      f"entry {su.entry:.{d}f} SL {su.sl:.{d}f} TP {su.tp:.{d}f} ({su.tp_label}) RR {su.rr} | "
                      f"{', '.join(su.confluences)}", style)
             self.journal.signal(su)
-            if self.cfg["strategy"]["entry_mode"] == "limit" and self.ex.supports_limit:
+            if self.strat_cfg["entry_mode"] == "limit" and self.ex.supports_limit:
                 self._place_limit(su, now)
 
     # ------------------------------------------------------------------ controls
+    def switch_method(self, method: str):
+        key = normalize_method(method)
+        if key == self.method:
+            return
+        now = self.now()
+        for su in self.active_setups():
+            self._end(su, "CANCELLED", f"switched method -> {METHODS[key]['short']}", now)
+        self.method = key
+        self.method_meta = METHODS[key]
+        self.strategy = create_strategy(key, self.cfg, self.clock)
+        self.seen.clear()
+        for s, st in self.syms.items():
+            st.an = Analysis()
+            st.raided.clear()
+            st.raid_until = 0.0
+            st.raid_text = ""
+            self._enqueue(s)
+        sec = self.strat_cfg
+        self.log(
+            f"METHOD SWITCHED -> {self.method_meta['name']} | style {self.style_meta['short']} "
+            f"({self.exec_tf}/{self.mid_tf}/{self.htf_tf}) | entry {sec['entry_mode']} | min grade {sec['min_grade']}",
+            f"bold black on {self.method_meta['accent']}",
+        )
+
+    def switch_style(self, style: str):
+        key = normalize_style(style)
+        if key == self.style:
+            return
+        now = self.now()
+        for su in self.active_setups():
+            self._end(su, "CANCELLED", f"switched style -> {STYLES[key]['short']}", now)
+        self.style = key
+        self.cfg, self.style_meta = apply_style_config(self.base_cfg, key)
+        self.exec_tf = self.style_meta["exec_tf"]
+        self.mid_tf = self.style_meta["mid_tf"]
+        self.htf_tf = self.style_meta["htf_tf"]
+        self.exec_sec = TF_SECONDS[self.exec_tf]
+        self.mid_sec = TF_SECONDS[self.mid_tf]
+        self.htf_sec = TF_SECONDS[self.htf_tf]
+        self.strategy = create_strategy(self.method, self.cfg, self.clock)
+        self.risk = RiskManager(self.cfg)
+        self._apply_symbol_filter()
+        self.seen.clear()
+        self.queue.clear()
+        self.queued.clear()
+        self.cur_bar_key = None
+        for st in self.all_syms.values():
+            st.an = Analysis()
+            st.m1 = st.m5 = st.h1 = st.d1 = None
+            st.m5_key = st.h1_key = -1
+            st.raided.clear()
+            st.raid_until = 0.0
+            st.raid_text = ""
+        for s in self.syms:
+            self._enqueue(s)
+        excl_note = f" | excluded: {','.join(self.excluded_syms)}" if self.excluded_syms else ""
+        self.log(
+            f"STYLE SWITCHED -> {self.style_meta['name']} ({self.exec_tf}/{self.mid_tf}/{self.htf_tf}) | "
+            f"{len(self.syms)} pairs{excl_note}",
+            f"bold black on {self.style_meta['accent']}",
+        )
+        if key == "swing" and self.method == "ict_sb":
+            self.log(
+                "TIP: SMC (Smart Money Concept) is recommended for SWING (press M twice to switch to SMC)",
+                "bold #ffd23f",
+            )
     def toggle_pause(self):
         self.paused = not self.paused
         self.log("AUTO-TRADING PAUSED (signals only)" if self.paused else "AUTO-TRADING RESUMED",

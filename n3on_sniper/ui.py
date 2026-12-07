@@ -105,7 +105,12 @@ class Dashboard:
 
         l1 = Text()
         l1.append_text(gradient(" ◢◤ N3ON//SNIPER ", self.f))
-        l1.append(" ICT SILVER BULLET • SNIPER ENTRY ENGINE ", style="bold #e6edf3")
+        meta = e.method_meta
+        smeta = e.style_meta
+        l1.append(f" {meta['short']} ", style=meta["badge_style"])
+        l1.append(" ")
+        l1.append(f" {smeta['short']} {e.exec_tf} ", style=smeta["badge_style"])
+        l1.append(" ")
         l1.append(SPIN[self.f % len(SPIN)] + " ", style="bold #00f0ff")
         badge = {"live": ("  LIVE  ", "bold white on #d0006f"), "paper": ("  PAPER  ", "bold black on #ffd23f"),
                  "sim": ("  SIM  ", "bold black on #00f0ff")}[e.mode]
@@ -140,7 +145,7 @@ class Dashboard:
                 l2.append(f" {bar} {dur(left)} left", style="#00f0ff")
         else:
             l2.append(" ○ OFF-KILLZONE ", style="bold #c9d1d9 on #2b3240")
-            l2.append(" sniper scan only", style=DIM)
+            l2.append(" SMC structure scan active" if e.method == "smc" else " sniper scan only", style=DIM)
         nxt = e.clock.next_sb(now)
         if nxt and not sb:
             l2.append(f"   NEXT ⟶ {nxt[0].name} {nxt[0].label()} in {dur(nxt[1])}", style="#b04cff")
@@ -187,7 +192,7 @@ class Dashboard:
             r3.append(" TRADING PAUSED ", style="bold black on #ffd23f")
         else:
             r3.append(" AUTO-TRADING ON ", style="bold black on #00ff9c")
-        r3.append(f"  {e.cfg['strategy']['entry_mode'].replace('_', ' ')}", style="#8a93a6")
+        r3.append(f"  {e.strat_cfg['entry_mode'].replace('_', ' ')}", style="#8a93a6")
         g.add_row(l1, r1)
         g.add_row(l2, r2)
         g.add_row(l3, r3)
@@ -245,7 +250,11 @@ class Dashboard:
                 Text(stage, style=sstyle),
                 sc,
             )
-        title = gradient(f" MARKET WATCH • {len(e.syms)} PAIRS • LIVE TICK ENGINE ", self.f)
+        excl_txt = f" • SKIP {','.join(e.excluded_syms)}" if e.excluded_syms else ""
+        title = gradient(
+            f" MARKET WATCH • {len(e.syms)} PAIRS • {e.exec_tf}/{e.mid_tf}/{e.htf_tf} {e.style_meta['short']}{excl_txt} ",
+            self.f,
+        )
         return Panel(t, title=title, title_align="left", border_style="#7a5cff", box=box.ROUNDED, padding=(0, 0))
 
     # ------------------------------------------------------------------ tick stream
@@ -255,7 +264,7 @@ class Dashboard:
         lines = list(e.stream)[-rows:]
         txt = Text(no_wrap=True, overflow="ellipsis")
         for i, (t, s, mv, bid, pips, spr, com, cst) in enumerate(lines):
-            sp = e.syms[s].spec
+            sp = e.all_syms[s].spec
             ts = datetime.fromtimestamp(t, NY)
             txt.append(ts.strftime("%H:%M:%S.") + f"{int((t % 1) * 1000):03d} ", style="#4b5563")
             txt.append(f"{s:<7}", style=sym_style(s))
@@ -284,7 +293,7 @@ class Dashboard:
             t.add_column(c, no_wrap=True, min_width=6 if c == "SYM" else None,
                          justify="right" if c in ("ENTRY", "SL", "TP", "RR", "DIST") else "left")
         for su in rows[:max(1, maxrows)]:
-            st = e.syms[su.symbol]
+            st = e.all_syms[su.symbol]
             d = st.spec.digits
             tk = st.tick
             dist = ""
@@ -295,19 +304,27 @@ class Dashboard:
                 stat = Text(f"{su.status[:3]} {dur((su.expires - now) / 60)}", style=STATUS_STYLE[su.status])
             else:
                 stat = Text(su.status[:7], style=STATUS_STYLE.get(su.status, DIM))
-            mdl = {"SILVER BULLET": "SB", "ICT SNIPER": "SNP", "SNIPER OFF-KZ": "OFF"}.get(su.model, su.model[:3])
+            mdl, mstyle = {
+                "SILVER BULLET": ("SB", "bold black on #ff3df2"),
+                "ICT SNIPER": ("SNP", "#b04cff"),
+                "SNIPER OFF-KZ": ("OFF", "#8a93a6"),
+                "SMC CHoCH": ("CHO", "bold black on #00f0ff"),
+                "SMC BOS": ("BOS", "bold black on #7a5cff"),
+            }.get(su.model, (su.model[:3], "#b04cff"))
             t.add_row(
                 Text(su.symbol, style=sym_style(su.symbol)),
                 Text("▲" if su.direction > 0 else "▼", style=f"bold {UP if su.direction > 0 else DN}"),
-                Text(mdl, style="bold black on #ff3df2" if mdl == "SB" else "#b04cff"),
+                Text(mdl, style=mstyle),
                 Text(su.grade, style=GRADE_STYLE.get(su.grade, "white")),
                 f"{su.entry:.{d}f}", Text(f"{su.sl:.{d}f}", style=DN), Text(f"{su.tp:.{d}f}", style=UP),
                 f"{su.rr:.1f}", Text(dist, style="#00f0ff"), stat,
             )
         n_act = sum(1 for su in rows if su.status in ("ARMED", "PENDING"))
-        title = Text(f" ◎ SNIPER SETUPS • {n_act} armed • {e.setups_today} today ",
-                     style="bold #ff3df2")
-        return Panel(t, title=title, title_align="left", border_style="#ff3df2", box=box.ROUNDED, padding=(0, 0))
+        panel_lbl = "SMC OB SETUPS" if e.method == "smc" else "SNIPER SETUPS"
+        panel_col = e.method_meta["accent"]
+        title = Text(f" ◎ {panel_lbl} • {n_act} armed • {e.setups_today} today ",
+                     style=f"bold {panel_col}")
+        return Panel(t, title=title, title_align="left", border_style=panel_col, box=box.ROUNDED, padding=(0, 0))
 
     # ------------------------------------------------------------------ positions
     def _positions(self, maxrows: int):
@@ -316,7 +333,7 @@ class Dashboard:
         for c in ("TICKET", "SYM", "SIDE", "LOT", "ENTRY", "SL", "TP", "R", "P/L"):
             t.add_column(c, no_wrap=True, justify="left" if c in ("TICKET", "SYM", "SIDE") else "right")
         for p in e.positions[:max(1, maxrows)]:
-            d = e.syms[p.symbol].spec.digits
+            d = e.all_syms[p.symbol].spec.digits
             col = UP if p.pnl >= 0 else DN
             t.add_row(str(p.ticket), Text(p.symbol, style=sym_style(p.symbol)),
                       Text("BUY" if p.direction > 0 else "SELL", style=f"bold {UP if p.direction > 0 else DN}"),
@@ -436,6 +453,10 @@ class Dashboard:
         t.append(" pause/resume ", style=DIM)
         t.append("[N]", style="bold #00f0ff")
         t.append(" news ", style=DIM)
+        t.append("[M][M]", style="bold #ff3df2")
+        t.append(" method ", style=DIM)
+        t.append("[T][T]", style="bold #00ff9c")
+        t.append(" style ", style=DIM)
         t.append("[X][X]", style="bold #ff4d6d")
         t.append(" flatten ", style=DIM)
         t.append("│ ", style="#374151")

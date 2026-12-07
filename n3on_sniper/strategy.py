@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from . import ict
-from .feed import Bars
+from .feed import TF_SECONDS, Bars
 
 GRADES = ["C", "B", "A", "A+"]
 
@@ -67,6 +67,7 @@ class Setup:
 class Analysis:
     atr: float = 0.0
     bias: int = 0
+    bias_m5: int = 0
     bias_d1: int = 0
     zone: str = "--"
     zone_pct: float = 0.5
@@ -75,6 +76,7 @@ class Analysis:
     day_ref: float = 0.0
     levels: list = field(default_factory=list)
     fvgs: list = field(default_factory=list)
+    obs: list = field(default_factory=list)  # (top, bottom, direction, label)
     stage: str = "WARMUP"
     stage_style: str = "#5f6b7a"
     best_score: int = 0
@@ -88,34 +90,122 @@ STAGE_STYLE = {
     "SWEPT": "bold #ffd23f",
     "MSS": "bold #ff3df2",
     "MSS_WEAK": "#c77dff",
+    "CHOCH": "bold #00f0ff",
+    "BOS": "bold #7a5cff",
+    "OB_WAIT": "bold #ffd23f",
+    "CHOCH_WEAK": "#5c9dff",
+    "BOS_WEAK": "#8a7cff",
     "WARMUP": "#5f6b7a",
 }
 
+METHODS = {
+    "ict_sb": {
+        "key": "ict_sb",
+        "code": "1",
+        "name": "ICT Silver Bullet / Sniper Entry",
+        "short": "ICT SILVER BULLET",
+        "header": "ICT SILVER BULLET • SNIPER ENTRY ENGINE",
+        "section": "strategy",
+        "badge_style": "bold black on #ff3df2",
+        "accent": "#ff3df2",
+        "style_rec": "Best for: Scalping & Intraday",
+        "tagline": "Liquidity Raid → Reclaim → MSS + Displacement → FVG Entry",
+        "highlights": [
+            "Hunts PDH/PDL, Asia/London/NY highs & lows, EQH/EQL & multi-TF swings",
+            "Requires stop-hunt reclaim + Market Structure Shift + Fair Value Gap",
+            "Scored around Silver Bullet windows (03-04, 10-11, 14-15 NY) & Killzones",
+            "Confluences: HTF bias, OTE (62-79%), OB+FVG overlap, SMT divergence, DOL",
+        ],
+        "models": "SILVER BULLET · ICT SNIPER · SNIPER OFF-KZ",
+    },
+    "smc": {
+        "key": "smc",
+        "code": "2",
+        "name": "Smart Money Concept (SMC)",
+        "short": "SMART MONEY CONCEPT",
+        "header": "SMART MONEY CONCEPT • SMC STRUCTURE ENGINE",
+        "section": "smc",
+        "badge_style": "bold black on #00f0ff",
+        "accent": "#00f0ff",
+        "style_rec": "★ Recommended for Swing · Works on All Styles",
+        "tagline": "HTF Structure → BOS / CHoCH → Unmitigated Order Block POI",
+        "highlights": [
+            "Maps multi-TF swing structure for Break of Structure (BOS) & CHoCH",
+            "Enters on fresh institutional Order Blocks (OB) backed by Imbalance (FVG)",
+            "Tracks Inducement (IDM) traps, HTF OB POI refinement & Liquidity sweeps",
+            "Structure-driven across all sessions — ideal for Swing, Intraday & Scalping",
+        ],
+        "models": "SMC CHoCH · SMC BOS",
+    },
+}
 
-class Strategy:
-    def __init__(self, cfg: dict, clock):
+_METHOD_ALIASES = {
+    "1": "ict_sb",
+    "ict_sb": "ict_sb",
+    "ict": "ict_sb",
+    "sb": "ict_sb",
+    "silver_bullet": "ict_sb",
+    "silver-bullet": "ict_sb",
+    "sniper": "ict_sb",
+    "2": "smc",
+    "smc": "smc",
+    "smart_money": "smc",
+    "smart-money": "smc",
+    "smart_money_concept": "smc",
+}
+
+
+def normalize_method(name: str | None) -> str:
+    if not name:
+        return "ict_sb"
+    k = _METHOD_ALIASES.get(str(name).strip().lower())
+    if k is None:
+        raise ValueError(f"unknown trading method '{name}' (expected 'ict_sb' or 'smc')")
+    return k
+
+
+def method_info(method: str) -> dict:
+    return METHODS[normalize_method(method)]
+
+
+def create_strategy(method: str, cfg: dict, clock):
+    key = normalize_method(method)
+    if key == "smc":
+        from .smc import SMCStrategy
+
+        return SMCStrategy(cfg, clock)
+    return Strategy(cfg, clock)
+
+
+class BaseStrategy:
+    method_key = "ict_sb"
+    config_key = "strategy"
+
+    def __init__(self, cfg: dict, clock, section: str | None = None):
         self.cfg = cfg
-        self.s = cfg["strategy"]
+        sec = section or self.config_key
+        self.config_key = sec
+        self.s = cfg[sec]
         self.r = cfg["risk"]
         self.clock = clock
+        prof = cfg.get("_style_profile") or {}
+        self.style_key = str(prof.get("key", cfg.get("style", "scalping")))
+        self.exec_tf = str(prof.get("exec_tf", "M1"))
+        self.mid_tf = str(prof.get("mid_tf", "M5"))
+        self.htf_tf = str(prof.get("htf_tf", "H1"))
+        self.exec_sec = TF_SECONDS[self.exec_tf]
+        self.mid_sec = TF_SECONDS[self.mid_tf]
+        self.htf_sec = TF_SECONDS[self.htf_tf]
 
-    # ------------------------------------------------------------------ public
-    def analyze(self, sym, spec, m1: Bars, m5: Bars, h1: Bars, d1: Bars, tick, now: float, peers):
-        an = Analysis(updated=now, bars=len(m1))
-        if len(m1) < 60 or tick is None:
-            return an, []
-        s = self.s
-        atr1 = ict.atr(m1, 14)
-        an.atr = atr1
-        if atr1 <= 0:
-            return an, []
+    def _fill_context(self, an: Analysis, m1: Bars, m5: Bars, h1: Bars, d1: Bars, tick):
         an.bias = ict.structure_bias(h1, 3) if len(h1) >= 20 else 0
+        an.bias_m5 = ict.structure_bias(m5, 2) if len(m5) >= 15 else 0
         if len(d1) >= 2:
             an.bias_d1 = 1 if d1.c[-1] > d1.c[-2] else -1
         if len(d1):
             an.day_ref = float(d1.c[-1])
         if len(h1) >= 10:
-            nb = int(s["dealing_range_h1_bars"])
+            nb = int(self.s["dealing_range_h1_bars"])
             hi = max(float(h1.h[-nb:].max()), tick.bid)
             lo = min(float(h1.l[-nb:].min()), tick.bid)
             an.dr_hi, an.dr_lo = hi, lo
@@ -123,58 +213,37 @@ class Strategy:
             an.zone_pct = pct
             an.zone = "PREM" if pct > 0.55 else ("DISC" if pct < 0.45 else "EQ")
 
-        levels = self._levels(m1, m5, h1, d1, now)
-        intact = [lv for lv in levels if lv.taken == 0.0]
-        an.levels = intact
-        an.fvgs = self._live_fvgs(m1, atr1)
-
-        setups = []
-        stages = []
-        for direction in (-1, 1):
-            su, stage = self._scan(sym, spec, m1, levels, intact, direction, atr1, tick, now, an, peers)
-            setups.extend(su)
-            if stage:
-                stages.append(stage)
-        an.stage, an.stage_style = "SCANNING", STAGE_STYLE["SCANNING"]
-        if stages:
-            stages.sort(key=lambda x: (x[0], x[1]), reverse=True)
-            _, _, txt, key = stages[0]
-            an.stage, an.stage_style = txt, STAGE_STYLE.get(key, "white")
-        if setups:
-            best = max(setups, key=lambda x: x.score)
-            an.best_score, an.best_grade = best.score, best.grade
-        return an, setups
-
     # ------------------------------------------------------------------ levels
     def _levels(self, m1: Bars, m5: Bars, h1: Bars, d1: Bars, now: float):
         L: list[Level] = []
         if len(d1):
             L.append(Level(float(d1.h[-1]), "BSL", "PDH", True, float(d1.t[-1] + 86400)))
             L.append(Level(float(d1.l[-1]), "SSL", "PDL", True, float(d1.t[-1] + 86400)))
-        if len(m5):
+        sess_bars = m5 if (len(m5) and self.mid_sec <= 900) else m1
+        if len(sess_bars):
             for name, (a, b) in self.clock.session_ranges(now).items():
                 if b > now:
                     continue
-                mask = (m5.t >= a) & (m5.t < b)
+                mask = (sess_bars.t >= a) & (sess_bars.t < b)
                 if mask.sum() >= 3:
-                    L.append(Level(float(m5.h[mask].max()), "BSL", f"{name} H", True, float(b)))
-                    L.append(Level(float(m5.l[mask].min()), "SSL", f"{name} L", True, float(b)))
+                    L.append(Level(float(sess_bars.h[mask].max()), "BSL", f"{name} H", True, float(b)))
+                    L.append(Level(float(sess_bars.l[mask].min()), "SSL", f"{name} L", True, float(b)))
         if len(h1) >= 10:
             hi, lo = ict.pivots(h1.h, h1.l, 3)
             cut = len(h1) - 72
             for i in hi[hi >= cut]:
-                L.append(Level(float(h1.h[i]), "BSL", "H1 SH", True, float(h1.t[i] + 4 * 3600)))
+                L.append(Level(float(h1.h[i]), "BSL", f"{self.htf_tf} SH", True, float(h1.t[i] + 4 * self.htf_sec)))
             for i in lo[lo >= cut]:
-                L.append(Level(float(h1.l[i]), "SSL", "H1 SL", True, float(h1.t[i] + 4 * 3600)))
+                L.append(Level(float(h1.l[i]), "SSL", f"{self.htf_tf} SL", True, float(h1.t[i] + 4 * self.htf_sec)))
         if len(m5) >= 10:
             hi, lo = ict.pivots(m5.h, m5.l, 2)
             cut = len(m5) - 150
             hi = hi[hi >= cut]
             lo = lo[lo >= cut]
             for i in hi:
-                L.append(Level(float(m5.h[i]), "BSL", "M5 SH", False, float(m5.t[i] + 3 * 300)))
+                L.append(Level(float(m5.h[i]), "BSL", f"{self.mid_tf} SH", False, float(m5.t[i] + 3 * self.mid_sec)))
             for i in lo:
-                L.append(Level(float(m5.l[i]), "SSL", "M5 SL", False, float(m5.t[i] + 3 * 300)))
+                L.append(Level(float(m5.l[i]), "SSL", f"{self.mid_tf} SL", False, float(m5.t[i] + 3 * self.mid_sec)))
             tol = 0.12 * ict.atr(m5)
             for arr, side, lab, src in ((hi, "BSL", "EQH", m5.h), (lo, "SSL", "EQL", m5.l)):
                 for a_i in range(len(arr) - 1):
@@ -185,13 +254,13 @@ class Strategy:
                         price = max(pa, pb) if side == "BSL" else min(pa, pb)
                         seg = src[arr[a_i]:arr[b_i] + 1]
                         if (side == "BSL" and seg.max() <= price) or (side == "SSL" and seg.min() >= price):
-                            L.append(Level(float(price), side, lab, True, float(m5.t[arr[b_i]] + 3 * 300)))
+                            L.append(Level(float(price), side, lab, True, float(m5.t[arr[b_i]] + 3 * self.mid_sec)))
         k = int(self.s["swing_strength"])
         hi, lo = ict.pivots(m1.h, m1.l, k)
         for i in hi:
-            L.append(Level(float(m1.h[i]), "BSL", "M1 SH", False, float(m1.t[i] + (k + 1) * 60)))
+            L.append(Level(float(m1.h[i]), "BSL", f"{self.exec_tf} SH", False, float(m1.t[i] + (k + 1) * self.exec_sec)))
         for i in lo:
-            L.append(Level(float(m1.l[i]), "SSL", "M1 SL", False, float(m1.t[i] + (k + 1) * 60)))
+            L.append(Level(float(m1.l[i]), "SSL", f"{self.exec_tf} SL", False, float(m1.t[i] + (k + 1) * self.exec_sec)))
         for lv in L:
             lv.taken = self._first_breach(lv, m1, m5, h1)
         L.sort(key=lambda x: (not x.major))
@@ -223,6 +292,70 @@ class Strategy:
                 if ict.fvg_state(m1, g) in ("FRESH", "TAPPED"):
                     out.append((g.top, g.bottom, d))
         return out[-8:]
+
+    def _smt(self, sym, direction, t_ref, peers):
+        win = 3 * self.exec_sec
+        prior_span = 40 * self.exec_sec
+        for a, b, inv in self.cfg.get("smt_pairs", []):
+            if sym not in (a, b):
+                continue
+            other = b if sym == a else a
+            pb = peers(other)
+            if pb is None or len(pb) < 60:
+                continue
+            recent = (pb.t >= t_ref - win) & (pb.t <= t_ref + win)
+            prior = (pb.t >= t_ref - prior_span) & (pb.t < t_ref - win)
+            if not recent.any() or not prior.any():
+                continue
+            want_low = (direction > 0) != bool(inv)
+            if want_low:
+                div = pb.l[recent].min() > pb.l[prior].min()
+            else:
+                div = pb.h[recent].max() < pb.h[prior].max()
+            if div:
+                return other
+        return None
+
+
+class Strategy(BaseStrategy):
+    method_key = "ict_sb"
+    config_key = "strategy"
+
+    def __init__(self, cfg: dict, clock):
+        super().__init__(cfg, clock, "strategy")
+
+    # ------------------------------------------------------------------ public
+    def analyze(self, sym, spec, m1: Bars, m5: Bars, h1: Bars, d1: Bars, tick, now: float, peers):
+        an = Analysis(updated=now, bars=len(m1))
+        if len(m1) < 60 or tick is None:
+            return an, []
+        atr1 = ict.atr(m1, 14)
+        an.atr = atr1
+        if atr1 <= 0:
+            return an, []
+        self._fill_context(an, m1, m5, h1, d1, tick)
+
+        levels = self._levels(m1, m5, h1, d1, now)
+        intact = [lv for lv in levels if lv.taken == 0.0]
+        an.levels = intact
+        an.fvgs = self._live_fvgs(m1, atr1)
+
+        setups = []
+        stages = []
+        for direction in (-1, 1):
+            su, stage = self._scan(sym, spec, m1, levels, intact, direction, atr1, tick, now, an, peers)
+            setups.extend(su)
+            if stage:
+                stages.append(stage)
+        an.stage, an.stage_style = "SCANNING", STAGE_STYLE["SCANNING"]
+        if stages:
+            stages.sort(key=lambda x: (x[0], x[1]), reverse=True)
+            _, _, txt, key = stages[0]
+            an.stage, an.stage_style = txt, STAGE_STYLE.get(key, "white")
+        if setups:
+            best = max(setups, key=lambda x: x.score)
+            an.best_score, an.best_grade = best.score, best.grade
+        return an, setups
 
     # ------------------------------------------------------------------ scan
     def _scan(self, sym, spec, m1: Bars, levels, intact, direction, atr1, tick, now, an, peers):
@@ -358,8 +491,8 @@ class Strategy:
         kind, win = self.clock.classify(t_m)
         if kind is None and not s["trade_outside_killzones"]:
             return None
-        exp = t_m + 60 + int(s["setup_expiry_bars"]) * 60
-        if kind == "SB":
+        exp = t_m + self.exec_sec + int(s["setup_expiry_bars"]) * self.exec_sec
+        if kind == "SB" and self.style_key == "scalping":
             exp = min(exp, self.clock.window_end_utc(win, t_m) + int(s["sb_expiry_grace_min"]) * 60)
         if exp <= now:
             return None
@@ -417,29 +550,8 @@ class Strategy:
         o_entry, o_sl, o_tp = f * entry, f * sl, f * tp
         top, bot = sorted((f * g.top, f * g.bottom), reverse=True)
         return Setup(
-            id=f"{sym}|{direction}|{int(v.t[j])}", symbol=sym, direction=direction, model=model,
+            id=f"{self.style_key}|{sym}|{direction}|{int(v.t[j])}", symbol=sym, direction=direction, model=model,
             window=win.name if win else "OFF", entry=o_entry, sl=o_sl, tp=o_tp, rr=round(rr, 2),
             grade=grade, score=score, confluences=conf, swept_label=lv.label, swept_price=lv.price,
             fvg_top=top, fvg_bottom=bot, tp_label=tp_label, created=now, expires=exp,
         )
-
-    def _smt(self, sym, direction, t_sweep, peers):
-        for a, b, inv in self.cfg.get("smt_pairs", []):
-            if sym not in (a, b):
-                continue
-            other = b if sym == a else a
-            pb = peers(other)
-            if pb is None or len(pb) < 60:
-                continue
-            recent = (pb.t >= t_sweep - 180) & (pb.t <= t_sweep + 180)
-            prior = (pb.t >= t_sweep - 2400) & (pb.t < t_sweep - 180)
-            if not recent.any() or not prior.any():
-                continue
-            want_low = (direction > 0) != bool(inv)
-            if want_low:
-                div = pb.l[recent].min() > pb.l[prior].min()
-            else:
-                div = pb.h[recent].max() < pb.h[prior].max()
-            if div:
-                return other
-        return None

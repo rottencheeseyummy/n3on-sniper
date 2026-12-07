@@ -1,2 +1,2 @@
-"""N3ON SNIPER - ICT Silver Bullet / Sniper Entry auto-trader for MetaTrader 5."""
-__version__ = "1.0.0"
+"""N3ON SNIPER - Dual-Method (ICT Silver Bullet & Smart Money Concept) auto-trader for MetaTrader 5."""
+__version__ = "1.1.0"

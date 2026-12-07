@@ -11,11 +11,17 @@ from .engine import Engine
 from .executor import LiveExecutor, PaperExecutor
 from .feed import MT5Feed, SimFeed
 from .journal import Journal
+from .selector import select_method, select_style
+from .strategy import METHODS, normalize_method
+from .styles import STYLE_ORDER, STYLES, normalize_style
 
 try:
     import msvcrt  # Windows non-blocking keyboard
 except ImportError:  # pragma: no cover
     msvcrt = None
+
+
+_ARROWS = {"H": "UP", "P": "DOWN", "K": "LEFT", "M": "RIGHT"}
 
 
 def _key():
@@ -25,7 +31,8 @@ def _key():
     while msvcrt.kbhit():
         ch = msvcrt.getwch()
         if ch in ("\x00", "\xe0"):
-            msvcrt.getwch()
+            code = msvcrt.getwch()
+            k = _ARROWS.get(code)
             continue
         k = ch
     return k
@@ -54,10 +61,14 @@ def build(args):
         if ok:
             feed = f
             notes.append((msg, "bold #00ff9c"))
+            conn_line = msg.removeprefix("MT5 connected: ")
         else:
             raise SystemExit(f"MT5 connect failed after preflight: {msg}")
+    else:
+        conn_line = ""
     if feed is None:
         feed = SimFeed(cfg)
+        conn_line = f"{len(feed.symbols)} pairs | clock x{feed.speed:g} starting {cfg['sim']['start_ny']} NY"
         notes.append((f"SIM feed: {len(feed.symbols)} pairs, clock x{feed.speed:g} starting "
                       f"{cfg['sim']['start_ny']} NY", "bold #00f0ff"))
     if mode == "live":
@@ -69,14 +80,64 @@ def build(args):
         elif not feed.status().get("trade_allowed"):
             notes.append(("MT5 'Algo Trading' button is OFF - orders get rejected until you switch it on",
                           "bold white on #8b0000"))
+
+    # Step 1/2: After MT5 connection is complete, pick the trading method
+    cli_method = getattr(args, "method", None)
+    if cli_method:
+        try:
+            method = normalize_method(cli_method)
+        except ValueError as e:
+            feed.shutdown()
+            raise SystemExit(str(e))
+    else:
+        method = select_method(cfg, mode, conn_line, bool(getattr(args, "headless", False)), _key)
+        if method is None:
+            feed.shutdown()
+            raise SystemExit("Method selection cancelled - exit by user.")
+
+    # Step 2/2: After picking method, pick the trading style (Scalping / Intraday / Swing)
+    cli_style = getattr(args, "style", None)
+    if cli_style:
+        try:
+            style = normalize_style(cli_style)
+        except ValueError as e:
+            feed.shutdown()
+            raise SystemExit(str(e))
+    else:
+        style, chosen_method = select_style(cfg, mode, method, conn_line, bool(getattr(args, "headless", False)), _key)
+        if style is None or chosen_method is None:
+            feed.shutdown()
+            raise SystemExit("Style selection cancelled - exit by user.")
+        if chosen_method != method:
+            notes.append((f"Switched method to {METHODS[chosen_method]['name']} (recommended for Swing)", "bold #00ff9c"))
+            method = chosen_method
+
     ex = LiveExecutor(feed, cfg, journal) if mode == "live" else PaperExecutor(feed, cfg, journal)
-    eng = Engine(cfg, feed, ex, journal, mode)
+    eng = Engine(cfg, feed, ex, journal, mode, method=method, style=style)
     ex.logf = eng.log
-    eng.log(f"N3ON SNIPER online | mode {mode.upper()} | entry {cfg['strategy']['entry_mode']} | "
-            f"min grade {cfg['strategy']['min_grade']} | magic {cfg['magic']}", "bold #ff3df2")
+    meta = METHODS[method]
+    smeta = STYLES[style]
+    sec = eng.strat_cfg
+    eng.log(
+        f"N3ON SNIPER online | method {meta['name']} | style {smeta['name']} "
+        f"({eng.exec_tf}/{eng.mid_tf}/{eng.htf_tf}) | mode {mode.upper()} | "
+        f"entry {sec['entry_mode']} | min grade {sec['min_grade']} | magic {cfg['magic']}",
+        f"bold {meta['accent']}",
+    )
+    if eng.excluded_syms:
+        eng.log(
+            f"{smeta['short']} style filter: excluded {', '.join(eng.excluded_syms)} "
+            f"(scanning {len(eng.syms)}/{len(eng.all_syms)} pairs)",
+            "bold #ffd23f",
+        )
+    if style == "swing" and method == "ict_sb":
+        eng.log(
+            "TIP: Smart Money Concept (SMC) is recommended for SWING (press M twice to switch live)",
+            "bold #ffd23f",
+        )
     for m, s in notes:
         eng.log(m, s)
-    return cfg, eng
+    return eng.cfg, eng
 
 
 def handle_key(eng, k, state):
@@ -88,6 +149,23 @@ def handle_key(eng, k, state):
         eng.toggle_pause()
     elif k in ("n", "N"):
         eng.toggle_news()
+    elif k in ("m", "M"):
+        nxt = "smc" if eng.method == "ict_sb" else "ict_sb"
+        if time.time() - state.get("m", 0) < 2.0:
+            state["m"] = 0
+            eng.switch_method(nxt)
+        else:
+            state["m"] = time.time()
+            eng.log(f"press M again within 2s to switch method -> {METHODS[nxt]['name']}", "bold #ffd23f")
+    elif k in ("t", "T"):
+        nxt = STYLE_ORDER[(STYLE_ORDER.index(eng.style) + 1) % len(STYLE_ORDER)]
+        if time.time() - state.get("t", 0) < 2.0:
+            state["t"] = 0
+            eng.switch_style(nxt)
+        else:
+            state["t"] = time.time()
+            excl = " (XAUUSD excluded)" if nxt == "swing" else ""
+            eng.log(f"press T again within 2s to switch style -> {STYLES[nxt]['name']}{excl}", "bold #ffd23f")
     elif k in ("x", "X"):
         if time.time() - state.get("x", 0) < 2.0:
             state["x"] = 0
@@ -164,9 +242,14 @@ def run_headless(cfg, eng, seconds: float):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(prog="n3on", description="N3ON SNIPER - ICT Silver Bullet auto-trader for MT5")
+    ap = argparse.ArgumentParser(
+        prog="n3on",
+        description="N3ON SNIPER - Dual-Method (ICT Silver Bullet & Smart Money Concept) auto-trader for MT5",
+    )
     ap.add_argument("--config", default="config.json")
     ap.add_argument("--mode", choices=["live", "paper", "sim"], help="override config mode")
+    ap.add_argument("--method", help="skip interactive method selector (ict_sb | smc)")
+    ap.add_argument("--style", help="skip interactive style selector (scalping | intraday | swing)")
     ap.add_argument("--headless", action="store_true", help="plain log output instead of the dashboard")
     ap.add_argument("--seconds", type=float, default=0.0, help="auto-stop after N seconds (0 = run forever)")
     ap.add_argument("--selftest", action="store_true", help="run offline strategy/risk/session tests")

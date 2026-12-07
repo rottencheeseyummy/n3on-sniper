@@ -208,7 +208,7 @@ def render(p: Probe, mode: str, attempt: int, retry_in: float, frame: int, check
         if acc is not None:
             st.append(f"  {acc.company} • {acc.server} • #{acc.login} • {TRADE_MODE.get(acc.trade_mode, '?')}",
                       style="bold #00ff9c")
-        st.append("\n  starting engine...  (press any key to skip)", style="#8a93a6")
+        st.append("\n  loading method selector...  (press any key to continue)", style="#8a93a6")
     elif checking:
         st.append(f"  checking MT5 connection (attempt {attempt})...", style="bold #00f0ff")
     else:
@@ -261,7 +261,7 @@ def _loop_headless(cfg, mode, retry, keyfn):
             print(f"MT5 preflight (attempt {attempt}):\n{rep}", flush=True)
             last = rep
         if p.ready:
-            print("MT5 CONNECTED - starting engine", flush=True)
+            print("MT5 CONNECTED - proceeding to method selection", flush=True)
             return "ok", p
         print(f"MT5 NOT READY (attempt {attempt}) - fix the above. Retry in {retry:.0f}s  "
               f"[R] retry  [S] sim  [Q]/Ctrl+C quit", flush=True)
@@ -292,7 +292,7 @@ def _loop_ui(cfg, mode, retry, keyfn):
             live.update(render(p, mode, attempt, 0, frame, True, False), refresh=True)
             p = probe(cfg, mode)
             if p.ready:
-                t_end = time.time() + 2.0
+                t_end = time.time() + 1.2
                 while time.time() < t_end:
                     frame += 1
                     live.update(render(p, mode, attempt, 0, frame, False, True), refresh=True)
